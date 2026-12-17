@@ -187,10 +187,11 @@ impl ServerOptionsBuilder {
         self
     }
 
-    /// Sets the client inactivity timeout in seconds (default: 30).
+    /// Sets the client inactivity timeout in seconds (default: 90).
     ///
-    /// Clients that haven't sent a message within this duration
-    /// are considered inactive and removed.
+    /// A client the server has heard nothing from within this time is let
+    /// go. `ServerOptions::client_timeout_seconds` says what counts and how
+    /// long to make it.
     pub fn client_timeout_seconds(mut self, seconds: u64) -> Self {
         self.options.client_timeout_seconds = seconds;
         self

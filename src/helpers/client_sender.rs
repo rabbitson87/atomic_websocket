@@ -263,8 +263,18 @@ impl ClientSenders {
 
     /// Checks for client timeouts and removes inactive clients.
     ///
-    /// Clients that haven't sent a message within 30 seconds of the current time
-    /// are considered inactive and are removed from the client HashMap.
+    /// A client that has sent nothing for `client_timeout_seconds` is let go:
+    /// any frame the server read on the connection that has the client's id
+    /// counts, its pings included. With `bebop` only that counts, and what
+    /// the server wrote to it does not (see [`ClientSendersTrait::send`]).
+    /// Without `bebop` a send that succeeds counts too.
+    ///
+    /// With `bebop` the server also tells a client it lets go, on its
+    /// connection. A client of this library that reads it ends the
+    /// connection, and its next send (its checker's ping, or the
+    /// application's) reports the link down and dials again. Without the
+    /// notice a client that woke up went on pinging a server that no longer
+    /// answered, until its checker called the link dead.
     ///
     /// # Complexity
     ///
@@ -276,10 +286,17 @@ impl ClientSenders {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .client_timeout_seconds as i64;
-        self.clients.retain(|_, client| {
+        self.clients.retain(|peer, client| {
             let keep = client.silent_for(now) <= Duration::from_secs(timeout.max(0) as u64);
             if !keep {
                 self.metrics.dec_connections_active();
+                if cfg!(feature = "bebop") {
+                    // Best effort, without waiting: the table is locked
+                    // here. A queue that is full belongs to a connection
+                    // nobody drains now; its client, if it wakes up, gets no
+                    // notice and falls back on its checker.
+                    let _ = client.sx.try_send(make_disconnect_message(peer));
+                }
             }
             keep
         });
@@ -328,7 +345,6 @@ impl ClientSenders {
     /// Marks `peer` heard from, if it is still registered with `sx`. One
     /// operation on the table, so a replacement registered meanwhile is not
     /// the one touched.
-    #[cfg(feature = "bebop")]
     pub(crate) fn touch_if_held(&self, peer: &str, sx: &Sender<Message>) {
         if let Some(mut client) = self.clients.get_mut(peer) {
             if client.sx.same_channel(sx) {
@@ -339,7 +355,6 @@ impl ClientSenders {
 
     /// Lets `peer` go, if it is still registered with `sx`; see
     /// [`touch_if_held`](Self::touch_if_held).
-    #[cfg(feature = "bebop")]
     pub(crate) fn remove_if_held(&self, peer: &str, sx: &Sender<Message>) {
         if self
             .clients
@@ -350,27 +365,12 @@ impl ClientSenders {
         }
     }
 
-    /// Sends a message to a specific client.
-    ///
-    /// Attempts to send a message to the specified client, with exponential backoff
-    /// retry logic in case of failures.
-    ///
-    /// # Arguments
-    ///
-    /// * `peer` - Client identifier
-    /// * `message` - WebSocket message to send
-    ///
-    /// # Returns
-    ///
-    /// `true` if the message was sent successfully, `false` otherwise
-    ///
-    /// # Complexity
-    ///
-    /// O(1) average case for DashMap lookup
     /// Queues `message` for `peer`, giving up after [`SEND_TIMEOUT`].
     ///
     /// Returning `false` means the caller should treat the peer as gone;
-    /// `ClientSendersTrait::send` removes it.
+    /// `ClientSendersTrait::send` lets go of the connection it used. This one
+    /// changes nothing in the table: it neither lets the peer go nor counts
+    /// the send as hearing from it.
     ///
     /// This used to retry with exponential backoff, which could not help with
     /// either thing that goes wrong here.
@@ -389,13 +389,20 @@ impl ClientSenders {
     /// one tablet's write completed — one tablet out of range stopped every
     /// broadcast to the other forty-seven for as long as it took.
     pub async fn send(&self, peer: &str, message: Message) -> bool {
-        let sender = {
-            let Some(client) = self.clients.get(peer) else {
-                return false;
-            };
-            client.sx.clone()
+        let Some(sender) = self.sender_of(peer) else {
+            return false;
         };
+        self.send_on(peer, &sender, message).await
+    }
 
+    /// The connection `peer` is registered with now, if any.
+    fn sender_of(&self, peer: &str) -> Option<Sender<Message>> {
+        self.clients.get(peer).map(|client| client.sx.clone())
+    }
+
+    /// Queues `message` on `sender`, a connection of `peer`, giving up after
+    /// [`SEND_TIMEOUT`], and counts it in the metrics.
+    async fn send_on(&self, peer: &str, sender: &Sender<Message>, message: Message) -> bool {
         match sender.send_timeout(message, SEND_TIMEOUT).await {
             Ok(_) => {
                 self.metrics.inc_messages_sent();
@@ -544,17 +551,32 @@ impl ClientSendersTrait for RwClientSenders {
         (**self).send_handle_message(data, peer);
     }
 
-    /// Sends a message to a specific client with retry and bookkeeping.
+    /// Sends a message to a specific client, and lets it go if the send
+    /// fails.
     ///
-    /// Delegates to `ClientSenders::send()` for the actual send+retry,
-    /// then updates send time on success or removes the peer on failure.
+    /// Only the connection the message was given to is let go. A client that
+    /// dialled again while the send waited (up to `SEND_TIMEOUT`) has its id
+    /// on the new connection by then, and keeps it. Before 0.9.10 the failure
+    /// removed whichever connection had the id.
+    ///
+    /// A send that succeeds is not hearing from the client. A kitchen screen
+    /// whose program is frozen, or whose PC is asleep, takes writes into its
+    /// socket buffer for minutes. Counted as hearing from it, every write kept
+    /// it in the table for as long as the server had something to send. With
+    /// `bebop` a client pings, and only what it sent counts (see
+    /// [`ClientSenders::check_client_send_time`]). Without `bebop` there is no
+    /// ping, so a send that succeeds still counts, as before.
     async fn send(&self, peer: &str, message: Message) -> bool {
-        let result = (**self).send(peer, message).await;
-        match result {
-            true => (**self).write_time(peer),
-            false => (**self).remove(peer),
+        let Some(sender) = (**self).sender_of(peer) else {
+            return false;
+        };
+        let sent = (**self).send_on(peer, &sender, message).await;
+        if !sent {
+            (**self).remove_if_held(peer, &sender);
+        } else if cfg!(not(feature = "bebop")) {
+            (**self).touch_if_held(peer, &sender);
         }
-        result
+        sent
     }
 
     async fn expire_send(&self, peer_list: &[String]) {
@@ -610,7 +632,7 @@ impl ClientSendersTrait for RwClientSenders {
 struct ClientSender {
     /// Message sender channel
     sx: Sender<Message>,
-    /// Timestamp of the last message sent
+    /// When the client was last heard from (wall clock, whole seconds)
     send_time: i64,
     /// The same moment on a clock that setting the wall clock does not move.
     heard: Option<tokio::time::Instant>,
@@ -1056,33 +1078,23 @@ mod tests {
         assert!(!senders.is_active("peer2").await);
     }
 
-    #[tokio::test]
-    async fn test_trait_send_updates_time_on_success() {
+    /// Without `bebop` a send that succeeds still counts as hearing from the
+    /// client (there is no ping). With it, see
+    /// `the_servers_own_sends_do_not_keep_a_silent_client`.
+    #[cfg(not(feature = "bebop"))]
+    #[tokio::test(start_paused = true)]
+    async fn without_bebop_a_send_that_succeeds_still_counts() {
         let senders = create_rw_client_senders();
         let (tx, mut rx) = mpsc::channel(8);
-
         senders.add("peer1", tx).await;
 
-        // 초기 send_time은 now()로 초기화됨
-        let initial_time = {
-            let time = senders.clients.get("peer1").unwrap().send_time;
-            assert!(time > 0);
-            time
-        };
-
-        // 메시지 전송
+        tokio::time::advance(Duration::from_secs(3600)).await;
         let msg = Message::Binary(Bytes::from_static(b"test"));
-        let result = senders.send("peer1", msg).await;
-        assert!(result);
+        assert!(senders.send("peer1", msg).await);
+        assert!(rx.recv().await.is_some());
 
-        // 수신 확인
-        let _ = rx.recv().await;
-
-        // send_time이 업데이트됨 (초기값 이상)
-        {
-            let time = senders.clients.get("peer1").unwrap().send_time;
-            assert!(time >= initial_time);
-        }
+        senders.check_client_send_time();
+        assert!(senders.is_active("peer1").await);
     }
 
     #[tokio::test]
@@ -1151,5 +1163,60 @@ mod tests {
 
         senders.check_client_send_time();
         assert!(senders.clients.contains_key("peer1"));
+    }
+
+    /// What the server writes to a client is not what it heard from it. A
+    /// kitchen screen whose program is frozen, or whose PC is asleep, takes
+    /// writes into its socket buffer for minutes. Up to 0.9.9 each of them
+    /// counted as hearing from it, and kept it in the table.
+    #[cfg(feature = "bebop")]
+    #[tokio::test(start_paused = true)]
+    async fn the_servers_own_sends_do_not_keep_a_silent_client() {
+        let senders = create_rw_client_senders();
+        let (tx, mut rx) = mpsc::channel(8);
+        senders.add("peer1", tx).await;
+
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        let msg = Message::Binary(Bytes::from_static(b"order"));
+        assert!(senders.send("peer1", msg).await, "the queue took it");
+        assert!(rx.recv().await.is_some());
+
+        senders.check_client_send_time();
+        assert!(!senders.is_active("peer1").await);
+    }
+
+    /// A send that fails lets go of the connection it was given to, not of
+    /// whichever one has the id by then. A client that dialled again while
+    /// the send waited out `SEND_TIMEOUT` was let go with its old connection,
+    /// and was unknown to the server until it dialled once more.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_send_lets_go_only_of_the_connection_it_was_given_to() {
+        let senders = create_rw_client_senders();
+        let (old, _old_rx) = mpsc::channel(1);
+        senders.add("peer1", old.clone()).await;
+        old.try_send(Message::Binary(Bytes::from_static(b"full")))
+            .expect("the queue starts empty");
+
+        let sending = {
+            let senders = senders.clone();
+            tokio::spawn(async move {
+                let msg = Message::Binary(Bytes::from_static(b"late"));
+                senders.send("peer1", msg).await
+            })
+        };
+        // The send takes the old connection and waits on its full queue.
+        tokio::task::yield_now().await;
+
+        let (new, _new_rx) = mpsc::channel(8);
+        senders.add("peer1", new).await;
+
+        assert!(
+            !sending.await.expect("send task"),
+            "the old queue never took it"
+        );
+        assert!(
+            senders.is_active("peer1").await,
+            "the new connection is kept"
+        );
     }
 }

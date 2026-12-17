@@ -69,7 +69,24 @@ pub struct ServerOptions {
     /// A value of -1 disables ping proxying
     pub proxy_ping: i16,
 
-    /// Seconds of client inactivity before the server considers the client disconnected
+    /// Seconds without a word from the client before the server lets it go
+    /// (default: 90; 30 before 0.9.10).
+    ///
+    /// Any frame read on the client's connection counts, its pings included.
+    /// With `bebop` only that counts: what the server wrote to the client
+    /// does not. Before 0.9.10 it did, and a frozen or sleeping client stayed
+    /// in the table for as long as the server wrote to it. Without `bebop` a
+    /// send that succeeds counts too.
+    ///
+    /// So with `bebop` every client has to send something within this time,
+    /// also while the server writes to it. A client of this library pings
+    /// `retry_seconds` after each pong (`ClientOptions`, default 30), each
+    /// time a little later than that: keep this at least three times the
+    /// clients' `retry_seconds`. That chain runs on the server's pongs. With
+    /// `use_ping: false` and `proxy_ping` here the application answers the
+    /// pings, and unless it answers with a pong such a client pings only
+    /// after two retry periods without a word from the server: a server that
+    /// writes to it more often than that lets it go whatever this is.
     pub client_timeout_seconds: u64,
 
     /// Interval in seconds for checking inactive clients (default: 15)
@@ -117,7 +134,7 @@ impl Default for ServerOptions {
         Self {
             use_ping: true,
             proxy_ping: -1,
-            client_timeout_seconds: 30,
+            client_timeout_seconds: 90,
             client_check_interval_secs: 15,
             per_connection_buffer_size: 8,
             handler_buffer_size: 1024,
@@ -545,6 +562,12 @@ where
             if connected {
                 // Handle incoming messages
                 while let Some(Ok(message)) = istream.next().await {
+                    // Heard from: whatever the client sent counts, a ping or
+                    // anything else, while this connection has its id. Only
+                    // this keeps it within `client_timeout_seconds`; what the
+                    // server writes to it does not (see
+                    // `ClientSendersTrait::send`).
+                    client_senders.touch_if_held(&id, &own);
                     let value = message.into_data();
                     let data = match get_data_schema(&value) {
                         Ok(data) => data,
@@ -694,6 +717,8 @@ where
         if connected {
             // Handle incoming messages - pass raw bytes
             while let Some(Ok(message)) = istream.next().await {
+                // Heard from, as in the `bebop` build (see there).
+                client_senders.touch_if_held(&peer_str, &sx);
                 let value = message.into_data();
 
                 // Middleware on_message check
@@ -733,15 +758,16 @@ where
 
 /// Answers a ping on the connection it came in on (see `inner_handle_ws`).
 ///
-/// Otherwise what `ClientSendersTrait::send` did with the pong when it went
-/// through the client table, and only while `peer` is registered with this
-/// connection:
+/// Otherwise what `ClientSendersTrait::send` does, and only while `peer` is
+/// registered with this connection:
 /// * a client that is not (it was let go, or another connection has its id)
 ///   gets no pong, as before: it hears nothing, and dials again, which is
 ///   the only way back into the table;
-/// * on success the client counts as heard from (one that only pings would
-///   otherwise be let go after `client_timeout_seconds`), on failure it is
-///   let go, and either way the metrics count it.
+/// * a pong that cannot be queued lets the client go, and either way the
+///   metrics count it.
+///
+/// The ping itself marked the client heard from when it was read (the first
+/// one by `add`). Before 0.9.10 the pong that went out did.
 ///
 /// `peer` is the id the connection's first frame gave. A later ping naming
 /// another client answers and refreshes this connection, not that client's
@@ -761,7 +787,6 @@ async fn answer_ping(
     {
         Ok(()) => {
             client_senders.metrics.inc_messages_sent();
-            client_senders.touch_if_held(peer, own);
         }
         Err(e) => {
             client_senders.metrics.inc_send_errors();
@@ -852,6 +877,8 @@ mod tests {
         let options = ServerOptions::default();
         assert!(options.use_ping);
         assert_eq!(options.proxy_ping, -1);
+        // Three times the clients' default `retry_seconds` (see the field).
+        assert_eq!(options.client_timeout_seconds, 90);
     }
 
     #[test]

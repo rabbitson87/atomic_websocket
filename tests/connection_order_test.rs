@@ -427,10 +427,11 @@ async fn the_server_answers_a_ping_on_the_connection_it_came_in_on() {
     );
 }
 
-/// A client that only pings stays in the server's table. The pong is what
-/// marks it heard from, and answering on the connection itself must not
-/// skip that: the client would be let go after `client_timeout_seconds`
-/// while its connection was fine, and nothing sent to it would arrive.
+/// A client that only pings stays in the server's table. Its pings mark it
+/// heard from (since 0.9.10; before, the pong that went out did), and
+/// answering on the connection itself must not skip that: the client would
+/// be let go after `client_timeout_seconds` while its connection was fine,
+/// and nothing sent to it would arrive.
 #[tokio::test]
 async fn a_client_that_only_pings_stays_registered_with_the_server() {
     use atomic_websocket::client_sender::{ClientSenders, ClientSendersTrait, ServerOptions};

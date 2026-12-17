@@ -1,5 +1,51 @@
 # Changes
 
+## 0.9.10
+
+### Fixed
+
+- A client that stopped talking stayed in the server's table for as long as
+  the server wrote to it. Every message the server queued for a client
+  counted as hearing from it, so `client_timeout_seconds` never ran out on a
+  client the server had something to say to. A kitchen screen whose program
+  froze, or whose PC went to sleep, takes writes into its socket buffer for
+  minutes, and the server went on counting it as there. Now any frame the
+  server reads on the connection that has the client's id counts, its pings
+  included, and with `bebop` only that counts. A pong that goes out no
+  longer counts either; the ping it answers does. Without `bebop` (no ping)
+  a send that succeeds still counts, as before, and what the client sends
+  now counts too.
+
+- A send that failed let go of whichever connection had the client's id by
+  then. A client that dialled again while the send waited out its timeout
+  lost its new connection with the old one, and was unknown to the server
+  until it dialled once more. Only the connection the message was given to
+  is let go now.
+
+### Changed
+
+- With `bebop` every client now has to send something within
+  `client_timeout_seconds`, also while the server writes to it. A client of
+  this library does: it pings `retry_seconds` after each pong. Keep the
+  timeout at least three times the clients' `retry_seconds`, because each
+  ping comes a little later than that. A server that answers pings in the
+  application (`ServerOptions` with `use_ping: false` and `proxy_ping`)
+  has to answer with a pong: otherwise such a client pings only after two
+  retry periods without a word from the server, and a server that writes
+  to it more often than that lets it go whatever the timeout.
+
+- The default `client_timeout_seconds` is 90 (was 30), three times the
+  default `retry_seconds`. With both at 30 a healthy client would be let go
+  now and then.
+
+- With `bebop` the server tells a client it lets go, on its connection
+  (best effort: not when the connection's queue is full). A client of this
+  library that reads it ends the connection, and its next send (its
+  checker's ping after two retry periods without a word from the server,
+  or the application's) reports the link down and dials again. Before, a
+  client that woke up went on pinging a server that no longer answered,
+  until its checker called the link dead after four retry periods.
+
 ## 0.9.9
 
 ### Fixed
