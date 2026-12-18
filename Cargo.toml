@@ -11,7 +11,7 @@ edition = "2021"
 rust-version = "1.77"
 
 [dependencies]
-tokio = { version = "1.54.1", default-features = false, features = [
+tokio = { version = "1.54.2", default-features = false, features = [
     "sync",
     "macros",
     "time",
@@ -27,11 +27,11 @@ thiserror = "2.0.21"
 
 bebop = { version = "3.2.3", optional = true }
 dashmap = "6.2.1"
-chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 
-rustls = { version = "0.23.46", features = [
+rustls = { version = "0.23.49", features = [
     "ring",
 ], default-features = false, optional = true }
 tokio-rustls = { version = "0.26.6", default-features = false, optional = true }
@@ -60,6 +60,6 @@ rustls = [
 rinf = ["dep:rinf"]
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["test-util"] }
+tokio = { version = "1.54.2", features = ["test-util"] }
 tokio-test = "0.4.6"
 tempfile = "3.27.0"
