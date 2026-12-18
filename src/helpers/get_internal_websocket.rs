@@ -8,6 +8,8 @@ use std::sync::{atomic::AtomicBool, Arc};
 
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
+#[cfg(feature = "bebop")]
+use std::{future::Future, pin::Pin};
 use tokio::{
     net::TcpStream,
     sync::mpsc,
@@ -19,6 +21,8 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use crate::generated::schema::Category;
 #[cfg(feature = "bebop")]
 use crate::helpers::common::get_data_schema;
+#[cfg(feature = "bebop")]
+use crate::{helpers::get_outer_websocket::wrap_get_outer_websocket, AtomicWebsocketType};
 use crate::{
     helpers::{
         common::{make_disconnect_message, make_ping_message},
@@ -333,6 +337,9 @@ pub async fn handle_websocket(
     let server_sender_clone = server_sender.clone();
     let server_ip_clone = server_ip.clone();
     let (stream_end_tx, mut stream_end_rx) = tokio::sync::oneshot::channel::<()>();
+    // Set when the server says it has let this client go.
+    let let_go = Arc::new(AtomicBool::new(false));
+    let told_let_go = let_go.clone();
 
     // Spawn a task to handle incoming messages
     let mut reader = tokio::spawn(async move {
@@ -388,6 +395,7 @@ pub async fn handle_websocket(
                 }
                 continue;
             } else if data.category == Category::Disconnect as u16 {
+                told_let_go.set_bool(true);
                 // Parse server IP from URL format (e.g., "ws://192.168.1.1:8080")
                 let peer = server_ip
                     .split("://")
@@ -502,7 +510,84 @@ pub async fn handle_websocket(
     // Normal exit: reset flag directly and disarm guard
     server_sender.write().await.is_try_connect = false;
     connect_guard.disarm();
+    if let_go.is_true() {
+        dial_again_after_notice(
+            connection_store,
+            &server_sender,
+            connection,
+            server_ip,
+            options,
+        )
+        .await;
+    }
     Ok(())
+}
+
+/// What a connection the server has let go does once it is over: dials the
+/// server again at once, as a send that finds the connection gone does.
+///
+/// The server lets a client go when it has heard nothing from it for its
+/// `client_timeout_seconds` (a client that was frozen or asleep), and tells
+/// it so. Left to the checker, the dial would wait until the client had
+/// heard nothing for two or four retry periods, counted from what it read
+/// on waking.
+///
+/// Only for a connection that has lasted two retry periods. The server sends
+/// the same notice to a connection it replaces with a newer one under the
+/// same client id, and two clients that share an id would otherwise take the
+/// server from each other as fast as they can dial. A connection that young
+/// is left to the checker, as before.
+///
+/// Nothing is done for a connection that is no longer the registered one, or
+/// has been dropped already: whoever registered the newer one, or dropped
+/// this one, decides what comes next.
+#[cfg(feature = "bebop")]
+async fn dial_again_after_notice(
+    connection_store: Arc<dyn ConnectionStore>,
+    server_sender: &RwServerSender,
+    connection: u64,
+    server_ip: String,
+    options: ClientOptions,
+) {
+    let lasted = Duration::from_secs(options.retry_seconds.max(1) * 2);
+    {
+        let mut guard = server_sender.write().await;
+        if !guard.is_live(connection) || !guard.registered_ago().is_some_and(|age| age >= lasted) {
+            return;
+        }
+        guard.drop_connection();
+    }
+    log_debug!("Let go by the server; dialing again");
+    server_sender.send_status(SenderStatus::Disconnected).await;
+    server_sender.send_status(SenderStatus::Reconnecting).await;
+    server_sender.read().await.metrics.inc_reconnections();
+    tokio::spawn(dial_again(
+        connection_store,
+        server_sender.clone(),
+        server_ip,
+        options,
+    ));
+}
+
+/// The dial [`dial_again_after_notice`] starts, for the kind of client this
+/// is. Boxed: the dial ends up in the function that asked for it.
+#[cfg(feature = "bebop")]
+fn dial_again(
+    connection_store: Arc<dyn ConnectionStore>,
+    server_sender: RwServerSender,
+    server_ip: String,
+    options: ClientOptions,
+) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    match options.atomic_websocket_type {
+        AtomicWebsocketType::Internal => Box::pin(async move {
+            wrap_get_internal_websocket(connection_store, server_sender, server_ip, options).await;
+        }),
+        AtomicWebsocketType::External => Box::pin(wrap_get_outer_websocket(
+            connection_store,
+            server_sender,
+            options,
+        )),
+    }
 }
 
 /// Handles an established WebSocket connection (raw bytes version).

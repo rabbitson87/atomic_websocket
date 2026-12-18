@@ -72,6 +72,9 @@ impl Metrics {
     }
 
     #[inline]
+    // Newer Rust calls `fetch_update` deprecated and names it `try_update`,
+    // which a compiler as old as this crate's `rust-version` does not have.
+    #[allow(deprecated)]
     pub fn dec_connections_active(&self) {
         let _ = self
             .connections_active

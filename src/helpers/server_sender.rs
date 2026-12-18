@@ -357,7 +357,7 @@ impl ServerSender {
     }
 
     /// Whether `connection` is the registered one and has not been dropped.
-    fn is_live(&self, connection: u64) -> bool {
+    pub(crate) fn is_live(&self, connection: u64) -> bool {
         self.connection == connection && self.sx.is_some()
     }
 
@@ -571,7 +571,8 @@ pub trait ServerSenderTrait {
     /// Registers a reference to self for recursive operations.
     async fn regist(&mut self, server_sender: RwServerSender);
 
-    /// Checks if the current server IP is valid and recently active.
+    /// Checks if the current server IP is valid, its connection open, and
+    /// the server recently heard from.
     async fn is_valid_server_ip(&self) -> bool;
 
     /// Removes the current server IP and drops the connection.
@@ -737,11 +738,21 @@ impl ServerSenderTrait for RwServerSender {
         self.write().await.regist(server_sender);
     }
 
-    /// Checks if the current server IP is valid and recently active.
+    /// Checks if the current server IP is valid, its connection open, and
+    /// the server recently heard from.
+    ///
+    /// Also needs a connection that is registered and still open. One that
+    /// has ended or been dropped is not valid, however recently the server
+    /// was heard from: a client that wakes reads what the server sent while
+    /// it was asleep, all in one moment, and that alone would pass a
+    /// connection the checker has just taken down for alive — and the dial
+    /// that follows would be turned away as already connected.
     async fn is_valid_server_ip(&self) -> bool {
         let guard = self.read().await;
         let window = Duration::from_secs(guard.options.retry_seconds.max(1) * 2);
-        !guard.server_ip.is_empty() && guard.heard_ago().is_some_and(|ago| ago < window)
+        !guard.server_ip.is_empty()
+            && guard.sx.as_ref().is_some_and(|sx| !sx.is_closed())
+            && guard.heard_ago().is_some_and(|ago| ago < window)
     }
 
     /// Removes the current server IP and drops the connection.
@@ -1101,6 +1112,37 @@ mod tests {
         // in its queue: a connection that cannot write never reads its queue.
         assert!(stop.is_cancelled());
         assert!(rx.try_recv().is_err(), "nothing is queued for the connection");
+    }
+
+    /// A connection is valid only while it is registered and open, however
+    /// recently the server was heard from: a client that wakes reads what
+    /// the server sent while it slept, all in one moment.
+    #[cfg(feature = "native-db")]
+    #[tokio::test]
+    async fn a_connection_that_is_over_is_not_valid_however_recently_heard() {
+        let sender: RwServerSender = Arc::new(tokio::sync::RwLock::new(ServerSender::new(
+            create_test_db_native(),
+            "".to_string(),
+            create_test_options_native(),
+        )));
+
+        let (tx, rx) = mpsc::channel(8);
+        sender.write().await.add(tx, "ws://192.168.1.100:9000");
+        sender.write_received_times().await;
+        assert!(sender.is_valid_server_ip().await, "open and heard from");
+
+        drop(rx);
+        sender.write_received_times().await;
+        assert!(!sender.is_valid_server_ip().await, "its connection ended");
+
+        let (tx, _rx) = mpsc::channel(8);
+        sender.write().await.add(tx, "ws://192.168.1.100:9000");
+        sender.write_received_times().await;
+        assert!(sender.is_valid_server_ip().await, "a new connection");
+
+        sender.write().await.drop_connection();
+        sender.write_received_times().await;
+        assert!(!sender.is_valid_server_ip().await, "dropped");
     }
 
     /// The same signal ends the connection whichever way it is dropped.
@@ -1685,11 +1727,9 @@ mod tests {
     async fn test_trait_is_valid_server_ip_with_recent_activity() {
         let sender = create_rw_server_sender();
 
-        // server_ip 설정 및 최근 활동 시간 업데이트
-        {
-            let mut guard = sender.write().await;
-            guard.server_ip = "192.168.1.100:9000".to_string();
-        }
+        // A registered connection, still open.
+        let (tx, _rx) = mpsc::channel(8);
+        sender.write().await.add(tx, "192.168.1.100:9000");
 
         // 활동 시간 업데이트
         sender.write_received_times().await;
@@ -1703,11 +1743,13 @@ mod tests {
     async fn test_trait_is_valid_server_ip_with_old_activity() {
         let sender = create_rw_server_sender();
 
+        // A registered connection, still open: only the age counts here.
+        let (tx, _rx) = mpsc::channel(8);
+        sender.write().await.add(tx, "192.168.1.100:9000");
         {
             let mut guard = sender.write().await;
-            guard.server_ip = "192.168.1.100:9000".to_string();
-            // 오래된 시간 설정 (retry_seconds * 2 보다 오래됨)
-            guard.server_received_times = 0;
+            // Heard from an hour ago, longer than retry_seconds * 2.
+            guard.server_received_times = now().timestamp() - 3600;
         }
 
         // 활동이 오래되어 유효하지 않음

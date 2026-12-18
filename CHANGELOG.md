@@ -22,6 +22,21 @@
   until it dialled once more. Only the connection the message was given to
   is let go now.
 
+- A client's connection that had ended, or that its checker had dropped,
+  still counted as connected (`is_valid_server_ip`) for up to two retry
+  periods after the server was last heard from. A client that woke up read
+  what the server had sent while it slept, all in one moment; the dial its
+  checker started after calling the link dead was turned away as already
+  connected, with `Connected` on the status channel, and the client dialled
+  only when the checker called the link dead once more. `is_valid_server_ip`
+  now also needs a connection that is registered and still open: one that
+  is over, or that the checker dropped, no longer counts however recently
+  the server was heard from. An application that dials again itself when it
+  reads `false` (a supervisor) does so sooner now. That includes a
+  connection the server replaced under the same client id: two clients that
+  share an id take the server from each other at the application's pace,
+  no longer two retry periods apart.
+
 ### Changed
 
 - With `bebop` every client now has to send something within
@@ -40,11 +55,18 @@
 
 - With `bebop` the server tells a client it lets go, on its connection
   (best effort: not when the connection's queue is full). A client of this
-  library that reads it ends the connection, and its next send (its
-  checker's ping after two retry periods without a word from the server,
-  or the application's) reports the link down and dials again. Before, a
-  client that woke up went on pinging a server that no longer answered,
-  until its checker called the link dead after four retry periods.
+  library that reads it ends the connection and dials again at once, with
+  `Disconnected` and `Reconnecting` on its status channel. It dials straight
+  away, as the dial after a failed send does: without `Connecting` and
+  without discovery. Before, a client
+  that woke up went on pinging a server that no longer answered, until its
+  checker called the link dead after four retry periods. The server sends
+  the same notice to a connection it replaces with a newer one under the
+  same client id, so a connection younger than two retry periods does not
+  dial again at once: two clients that share an id would otherwise take
+  the server from each other as fast as they can dial. Such a connection
+  dials on its next send, as before (the ping due after its last pong, its
+  checker's ping, or the application's).
 
 ## 0.9.9
 

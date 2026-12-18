@@ -271,10 +271,11 @@ impl ClientSenders {
     ///
     /// With `bebop` the server also tells a client it lets go, on its
     /// connection. A client of this library that reads it ends the
-    /// connection, and its next send (its checker's ping, or the
-    /// application's) reports the link down and dials again. Without the
-    /// notice a client that woke up went on pinging a server that no longer
-    /// answered, until its checker called the link dead.
+    /// connection and dials again at once, if the connection had lasted two
+    /// of its retry periods; a younger one dials on its next send (its
+    /// checker's ping, or the application's). Without the notice a client
+    /// that woke up went on pinging a server that no longer answered, until
+    /// its checker called the link dead.
     ///
     /// # Complexity
     ///
